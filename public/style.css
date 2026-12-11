@@ -168,6 +168,20 @@ body {
     }
 }
 
+.shop-item-count {
+    display: none;
+    padding: 0 1.25rem 0.5rem 1.25rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.app-container.shop-mode .shop-item-count {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
 header {
     display: flex;
     justify-content: center;

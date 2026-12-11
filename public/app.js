@@ -29,13 +29,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     let appState = {
         lists: [],
         currentListId: null,
-        mode: 'home',
-        editMode: true,
         updatedAt: 0
     };
 
-    let currentMode = 'home'; // 'home' or 'shop'
+    let currentMode = 'shop'; // 'home' or 'shop'
     let editMode = true;
+    const scrollPositions = {};
     let listsMenuOpen = false;
     let draggedElement = null;
     let dragType = null;
@@ -62,6 +61,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // --- DOM Elements ---
     const groceryList = document.getElementById('grocery-list');
+    const shopItemCountEl = document.getElementById('shop-item-count');
     const appContainer = document.querySelector('.app-container');
     const listsMenu = document.getElementById('lists-menu');
     const bottomToolbar = document.querySelector('.bottom-toolbar');
@@ -595,13 +595,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                     items: []
                 }],
                 currentListId: defaultListId,
-                mode: 'home',
-                editMode: true,
                 updatedAt: 0
             };
+            currentMode = 'shop';
+            editMode = true;
+            Object.keys(scrollPositions).forEach(k => delete scrollPositions[k]);
             localStorage.removeItem('grocery-app-state');
             localStorage.removeItem('grocery-mode');
             localStorage.removeItem('grocery-edit-mode');
+            localStorage.removeItem('grocery-current-list-id');
             localStorage.setItem('grocery-logged-in', 'false');
         }
 
@@ -641,8 +643,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                     appState.lists.forEach(l => {
                         if (!l.displayMode) l.displayMode = 'auto';
                     });
-                    currentMode = localStorage.getItem('grocery-mode') || 'home';
-                    editMode = localStorage.getItem('grocery-edit-mode') === 'true';
+                    currentMode = localStorage.getItem('grocery-mode') || 'shop';
+                    const savedEditMode = localStorage.getItem('grocery-edit-mode');
+                    if (savedEditMode !== null) {
+                        editMode = savedEditMode === 'true';
+                    }
+                    const savedListId = localStorage.getItem('grocery-current-list-id');
+                    if (savedListId && appState.lists.some(l => l.id === savedListId)) {
+                        appState.currentListId = savedListId;
+                    }
                 }
             } catch (e) {
                 console.error("Failed to load local state:", e);
@@ -663,8 +672,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                 items: []
             }];
             appState.currentListId = defaultListId;
-            appState.mode = 'home';
-            appState.editMode = true;
         }
 
         // Apply initial UI
@@ -718,8 +725,25 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
+    function getScrollKey(mode) {
+        return `${appState.currentListId || 'default'}:${mode}`;
+    }
+
+    function saveScrollPosition(mode) {
+        scrollPositions[getScrollKey(mode)] = {
+            windowY: window.scrollY,
+            containerTop: appContainer ? appContainer.scrollTop : 0
+        };
+    }
+
+    function restoreScrollPosition(mode) {
+        const saved = scrollPositions[getScrollKey(mode)] || { windowY: 0, containerTop: 0 };
+        window.scrollTo({ top: saved.windowY, left: 0, behavior: 'instant' });
+        if (appContainer) appContainer.scrollTop = saved.containerTop;
+    }
+
     function animateModeSwitch(doSwitchCallback) {
-        // Mode fade transition: out → scroll & switch → in
+        // Mode fade transition: out → switch & restore scroll → in
         const fadeOutClass = 'mode-fade-out';
         const fadeInClass = 'mode-fade-in';
 
@@ -728,11 +752,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             groceryList.removeEventListener('animationend', onOut);
             groceryList.classList.remove(fadeOutClass);
 
-            // Scroll to top when current content is faded out
-            window.scrollTo(0, 0);
-            if (appContainer) appContainer.scrollTop = 0;
-
             doSwitchCallback();
+            restoreScrollPosition(currentMode);
 
             groceryList.classList.add(fadeInClass);
             groceryList.addEventListener('animationend', function onIn() {
@@ -744,6 +765,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function switchMode(newMode, animate = false) {
         if (newMode === currentMode) return;
+
+        saveScrollPosition(currentMode);
 
         const doSwitch = () => {
             // Auto-sort when switching FROM Shop TO Home
@@ -764,6 +787,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         if (!animate) {
             doSwitch();
+            restoreScrollPosition(newMode);
             return;
         }
 
@@ -1477,6 +1501,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         return appState.lists.find(l => l.id === appState.currentListId);
     }
 
+    function applyRemoteState(remoteState) {
+        const remoteLists = remoteState.lists || [];
+        const localListId = appState.currentListId || localStorage.getItem('grocery-current-list-id');
+        const hasLocalList = localListId && remoteLists.some(l => l.id === localListId);
+        const resolvedListId = hasLocalList
+            ? localListId
+            : (remoteState.currentListId && remoteLists.some(l => l.id === remoteState.currentListId)
+                ? remoteState.currentListId
+                : (remoteLists[0]?.id || null));
+
+        appState = {
+            ...remoteState,
+            lists: remoteLists,
+            currentListId: resolvedListId
+        };
+        appState.lists.forEach(l => {
+            if (!l.displayMode) l.displayMode = 'auto';
+        });
+        localStorage.setItem('grocery-app-state', JSON.stringify(appState));
+        renderListsMenu();
+        updateModeUI();
+        renderList();
+    }
+
     let firstSync = true;
     async function syncWithFirestore(user) {
         if (!user) return;
@@ -1490,13 +1538,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const localHasItems = appState.lists && appState.lists.some(l => l.items && l.items.length > 0);
 
                     if (cloudHasItems) {
-                        // Cloud version of data should be used
-                        appState = remoteState;
-                        currentMode = remoteState.mode || 'home';
-                        editMode = remoteState.editMode !== undefined ? remoteState.editMode : true;
-                        renderListsMenu();
-                        updateModeUI();
-                        renderList();
+                        // Cloud version of data should be used (without overwriting local UI state)
+                        applyRemoteState(remoteState);
                         return;
                     } else if (localHasItems) {
                         // Cloud exists but is empty, push local data
@@ -1506,12 +1549,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 if (remoteState.updatedAt > appState.updatedAt) {
-                    appState = remoteState;
-                    currentMode = remoteState.mode || 'home';
-                    editMode = remoteState.editMode !== undefined ? remoteState.editMode : true;
-                    renderListsMenu();
-                    updateModeUI();
-                    renderList();
+                    applyRemoteState(remoteState);
                 }
             } else if (firstSync) {
                 firstSync = false;
@@ -1545,11 +1583,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     function switchList(id) {
         if (appState.currentListId === id) return; // Fix double tap bug by preventing instantly unmounting the target 
 
+        saveScrollPosition(currentMode);
         appState.currentListId = id;
-        saveAppState();
+        localStorage.setItem('grocery-current-list-id', id);
+        localStorage.setItem('grocery-app-state', JSON.stringify(appState));
         renderListsMenu();
         updateModeUI(); // Apply the theme of the new list
         renderList();
+        restoreScrollPosition(currentMode);
     }
 
     function renameList(id) {
@@ -2033,16 +2074,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (updateTimestamp) {
             appState.updatedAt = Date.now();
         }
-        appState.mode = currentMode;
-        appState.editMode = editMode;
 
-        // Save locally first
+        // Save locally first (including local UI state)
         localStorage.setItem('grocery-app-state', JSON.stringify(appState));
-        localStorage.setItem('grocery-mode', currentMode);
-        localStorage.setItem('grocery-edit-mode', editMode.toString());
+        saveMode();
+        if (appState.currentListId) {
+            localStorage.setItem('grocery-current-list-id', appState.currentListId);
+        }
 
-        // Clone appState for saving, filtering out items that are currently pending deletion
+        // Clone appState for Firestore, excluding local UI state and items pending deletion
         const stateToSave = JSON.parse(JSON.stringify(appState));
+        delete stateToSave.mode;
+        delete stateToSave.editMode;
+        delete stateToSave.currentListId;
         stateToSave.lists.forEach(list => {
             list.items = list.items.filter(item => !item.pendingDelete);
         });
@@ -2058,7 +2102,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function saveMode() {
-        saveAppState(false);
+        localStorage.setItem('grocery-mode', currentMode);
+        localStorage.setItem('grocery-edit-mode', editMode.toString());
     }
 
     function renderListsMenu() {
@@ -2177,8 +2222,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Pre-group items for shop mode
         const groupedMap = new Map();
         const nameToSection = new Map();
+        let shopTotalCheckboxes = 0;
+        let shopRemainingCheckboxes = 0;
         if (!isHome) {
             currentList.items.forEach(item => {
+                if (item.pendingDelete) return;
                 const name = item.text.trim();
                 if (!groupedMap.has(name)) {
                     groupedMap.set(name, {
@@ -2187,6 +2235,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         wantCount: 0,
                         haveCount: 0,
                         shopCompleted: true,
+                        shopCheckOrder: item.shopCheckOrder || null,
                         shopSectionId: item.shopSectionId,
                         shopIndex: item.shopIndex,
                         allIds: []
@@ -2198,14 +2247,36 @@ document.addEventListener('DOMContentLoaded', async () => {
                 group.haveCount += item.haveCount;
                 group.allIds.push(item.id);
                 if (item.shopCompleted === false) group.shopCompleted = false;
+                if (item.shopCheckOrder) {
+                    group.shopCheckOrder = Math.max(group.shopCheckOrder || 0, item.shopCheckOrder);
+                }
             });
 
-            // Enforce "zero left to buy = checked" for the group
+            // Enforce "zero left to buy = checked" for the group and count checkboxes
             groupedMap.forEach(group => {
                 if (group.haveCount >= group.wantCount) {
                     group.shopCompleted = true;
                 }
+                const toBuy = Math.max(0, group.wantCount - group.haveCount);
+                if (toBuy > 0) {
+                    shopTotalCheckboxes++;
+                    if (!group.shopCompleted) {
+                        shopRemainingCheckboxes++;
+                    }
+                }
             });
+        }
+
+        if (shopItemCountEl) {
+            if (isHome) {
+                shopItemCountEl.textContent = '';
+            } else {
+                const checkedCount = shopTotalCheckboxes - shopRemainingCheckboxes;
+                const itemWord = shopTotalCheckboxes === 1 ? 'item' : 'items';
+                shopItemCountEl.textContent = checkedCount > 0
+                    ? `${shopRemainingCheckboxes} / ${shopTotalCheckboxes} ${itemWord}`
+                    : `${shopTotalCheckboxes} ${itemWord}`;
+            }
         }
 
         sections.forEach((section) => {
@@ -2268,7 +2339,21 @@ document.addEventListener('DOMContentLoaded', async () => {
             itemsUl.dataset.sectionId = section.id;
             itemsUl.dataset.type = 'item-placeholder'; // Allow empty UL to receive drops
 
-            sectionItems.sort((a, b) => a[indexKey] - b[indexKey]);
+            if (!isHome && !editMode) {
+                sectionItems.sort((a, b) => {
+                    const aCompleted = !!a.shopCompleted;
+                    const bCompleted = !!b.shopCompleted;
+                    if (aCompleted !== bCompleted) {
+                        return aCompleted ? 1 : -1;
+                    }
+                    if (aCompleted && bCompleted) {
+                        return (a.shopCheckOrder || 0) - (b.shopCheckOrder || 0) || a[indexKey] - b[indexKey];
+                    }
+                    return a[indexKey] - b[indexKey];
+                });
+            } else {
+                sectionItems.sort((a, b) => a[indexKey] - b[indexKey]);
+            }
 
             if (!isHome) {
                 itemsUl.classList.add('shop-mode');
